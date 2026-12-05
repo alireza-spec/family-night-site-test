@@ -6777,6 +6777,51 @@ async function openDetail(type, id) {
    cast / trailers / gallery / IMDb id are then hydrated through the
    worker endpoints, and the download archive is also searched by
    title as a fallback, so the box still fills whenever data exists. */
+/* ---------- FN-BAKED-SIM v1: precomputed similar rail (no-VPN) ----------
+   Sim shards (download-data/sections/sim-00..15.json, shard = tmdb_id % 16)
+   carry the top-10 similar titles per title as self-contained cards.
+   The local detail sheet renders a same-type catalog sample as its
+   «آثار مشابه» rail; once the shard lands, the baked rail replaces it in
+   place (same late-fill pattern as the cast / gallery hydrates). A title
+   with no baked entry keeps the catalog rail untouched. The patch only
+   ever touches the LOCAL render: the #d-panel-info node captured at
+   render time must still be in the DOM — a full-path re-render builds a
+   fresh sheet, so a late shard never clobbers the live TMDB
+   recommendations rail. Fetch is same-origin relative
+   ('download-data/sections/') — NOT FN_SECTIONS_BASE, which points at
+   the MAIN repo pinned commit. */
+async function fnBakedSimilar(type, id, token, infoEl) {
+  try {
+    var shard = 'sim-' + String(id % 16).padStart(2, '0') + '.json';
+    var map = await fnStaticJson(shard, 2, 'download-data/sections/');
+    if (!map || token !== detailToken || !infoEl || !document.body.contains(infoEl)) return;
+    var entries = map[type + ':' + id] || [];
+    if (!entries.length) return;
+    var cards = entries.slice(0, 10).map(function (e) {
+      return { id: e[0], media_type: type, title: e[2], original_title: e[3], poster_path: e[4], backdrop_path: '', vote_average: e[5], release_date: e[6], first_air_date: e[6] };
+    });
+    try { cacheItems(cards); } catch (e2) {}
+    var html = cards.map(function (x) { return cardHtml(x); }).join('');
+    var secs = infoEl.querySelectorAll('.sec');
+    var rail = null;
+    for (var i = 0; i < secs.length; i++) {
+      var h = secs[i].querySelector('h2');
+      if (h && h.textContent.trim() === 'آثار مشابه') { rail = secs[i]; break; }
+    }
+    if (rail) {
+      var track = rail.querySelector('.rail-track');
+      if (track) track.innerHTML = html;
+      else rail.innerHTML = '<h2>آثار مشابه</h2><div class="rail-track" style="padding-inline:0">' + html + '</div>';
+    } else {
+      var slot = infoEl.querySelector('#d-coll-slot');
+      var div = document.createElement('div');
+      div.className = 'sec';
+      div.innerHTML = '<h2>آثار مشابه</h2><div class="rail-track" style="padding-inline:0">' + html + '</div>';
+      if (slot && slot.parentNode) slot.parentNode.insertBefore(div, slot.nextSibling);
+      else infoEl.appendChild(div);
+    }
+  } catch (e) {}
+}
 function renderLocalDetail(type, id, item, token) {
   const sheet = $('#detail-sheet');
   if (token !== detailToken) return;
@@ -6811,6 +6856,10 @@ function renderLocalDetail(type, id, item, token) {
   wireAi(aiContext(o, ''));
   loadTitleKeywords(type, id, () => token === detailToken);
   hydrateLocalDetail(type, id, token, item, o);
+  /* FN-BAKED-SIM v1: replace the catalog-sample similar rail with the
+     precomputed sim rail once the shard lands (fail-open, local render
+     only — see fnBakedSimilar). */
+  try { fnBakedSimilar(type, id, token, document.getElementById('d-panel-info')); } catch (e) {}
 }
 async function hydrateLocalDetail(type, id, token, item, o) {
   const alive = () => token === detailToken && document.body.contains($('#d-panel-cast'));
