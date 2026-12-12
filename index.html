@@ -10531,7 +10531,101 @@ function fnPlayerWire(d) {
     else if (e.key === 'Escape') fnPlayerClose();
   });
 }
+/* FN-TEST-NATIVE-PLAYER v1 (TEST page only — never port to the main site):
+   When the test APK injects window.FamilyNightNative, a play tap hands the
+   resolved direct file URL to ExoPlayer instead of the web <video> player.
+   When the bridge is absent, __fnNativeTryPlay returns false at once and
+   fnPlayerOpen runs exactly as before. Trailers never divert (opts.trailer).
+   subtitleUrl is always null: this page has no subtitle URL — SoftSub rows
+   are hardsub (subtitle burned into the file), and the only detachable
+   subtitles are user-uploaded .srt/.vtt text held in localStorage, never a
+   URL. startPositionSec reuses the web player's own saved-position rule
+   (localStorage 'fnplay:pos:<hash>', valid only t>15, dur>30, t<dur-15).
+   Error fallback: the native side calls window.__fnNativePlayerError(
+   movieId, code, playUrl) on ExoPlayer failure; the shim marks that URL
+   failed-once and re-runs fnPlayerOpen for the same row, which then takes
+   the web path (the failed hash is skipped by the intercept). */
+var __fnNativePending = (typeof __fnNativePending !== 'undefined') ? __fnNativePending : {};
+var __fnNativeFailed = (typeof __fnNativeFailed !== 'undefined') ? __fnNativeFailed : {};
+function __fnNativeSavedPos(url) {
+  try {
+    var raw = localStorage.getItem('fnplay:pos:' + fnPlayHash(url || ''));
+    var j = raw ? JSON.parse(raw) : null;
+    if (j && +j.t > 15 && +j.dur > 30 && +j.t < +j.dur - 15) return Math.floor(+j.t);
+  } catch (e) {}
+  return 0;
+}
+function __fnNativeTryPlay(p, opts) {
+  if (opts && opts.trailer) return false; /* trailers stay in the web player */
+  var bridge = window.FamilyNightNative;
+  if (!bridge || typeof bridge.play !== 'function') return false;
+  var url = p && p.play_url;
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  var hash = (typeof fnPlayHash === 'function') ? fnPlayHash(url) : url;
+  if (__fnNativeFailed[hash]) return false; /* native already failed once: web player */
+  var ctx = (typeof FN_PLAY !== 'undefined' && FN_PLAY.ctx) || {};
+  var entry = (typeof FN_PLAY !== 'undefined' && FN_PLAY.entry) || {};
+  var title = entry.title || ctx.title || 'Family Night';
+  var movieId = String(ctx.imdbId || (typeof FN_PLAY !== 'undefined' && FN_PLAY.key) || ctx.id || '');
+  __fnNativePending[hash] = { p: p, opts: opts || null, movieId: movieId, at: Date.now() };
+  try {
+    var r = bridge.play(url, title, null, __fnNativeSavedPos(url), movieId);
+    if (r === false) { delete __fnNativePending[hash]; return false; }
+  } catch (e) { delete __fnNativePending[hash]; return false; }
+  return true;
+}
+/* Native-side error callback (called by the APK, never by the page):
+   __fnNativePlayerError(movieId, code, playUrl) — playUrl is the exact URL
+   that failed (same title can have several qualities); movieId/code alone
+   are enough when only one play is pending. code is a free string, e.g.
+   'source' | 'decode' | 'network' | 'timeout'. After this call the web
+   player opens for that same row. */
+window.__fnNativePlayerError = function (movieId, code, playUrl) {
+  var hash = null, rec = null, k;
+  try {
+    if (playUrl && typeof fnPlayHash === 'function') {
+      hash = fnPlayHash(playUrl);
+      rec = __fnNativePending[hash];
+    }
+    if (!rec) {
+      for (k in __fnNativePending) {
+        if (__fnNativePending[k].movieId === String(movieId)) { rec = __fnNativePending[k]; hash = k; break; }
+      }
+    }
+    if (!rec) return; /* stale/unknown error: nothing to fall back to */
+    if (Date.now() - (rec.at || 0) > 600000) { delete __fnNativePending[hash]; return; }
+    __fnNativeFailed[hash] = true;
+    delete __fnNativePending[hash];
+    fnPlayerOpen(rec.p, rec.opts);
+  } catch (e) {}
+};
+/* Native-side close callback (called by the APK on EVERY native exit):
+   __fnNativeClosed(movieId, positionSec, durationSec, ended, errorCode).
+   Persists the resume position in the web player's own store
+   ('fnplay:pos:<hash>' = {t, dur}, same validity rule as the web player)
+   so a later web play offers "continue". On a non-empty errorCode it
+   defers to __fnNativePlayerError, which re-opens the web player for the
+   same row. Ended clears the stored position, like the web player. */
+window.__fnNativeClosed = function (movieId, positionSec, durationSec, ended, errorCode) {
+  try {
+    var k, rec = null, hash = null;
+    for (k in __fnNativePending) {
+      if (__fnNativePending[k].movieId === String(movieId)) { rec = __fnNativePending[k]; hash = k; break; }
+    }
+    if (!rec) return; /* stale/unknown close: nothing to persist */
+    var url = rec.p && rec.p.play_url;
+    if (errorCode) { window.__fnNativePlayerError(movieId, errorCode, url); return; }
+    delete __fnNativePending[hash];
+    if (!url || typeof fnPlayHash !== 'function') return;
+    var key = 'fnplay:pos:' + fnPlayHash(url);
+    if (ended) { localStorage.removeItem(key); return; }
+    var t = +positionSec || 0, d = +durationSec || 0;
+    if (t > 15 && d > 30 && t < d - 15) localStorage.setItem(key, JSON.stringify({ t: t, dur: d }));
+  } catch (e) {}
+};
 function fnPlayerOpen(p, opts) {
+  /* FN-TEST-NATIVE-PLAYER: hand off to the native player when present; otherwise fall through to the web player untouched. */
+  if (__fnNativeTryPlay(p, opts)) return;
   fnPlayerEnsureDom();
   var ctx = FN_PLAY.ctx, entry = FN_PLAY.entry;
   /* FN-DN-TRAILER v1: trailer mode — same player, subtitle options
@@ -12000,7 +12094,7 @@ let dlaListCurrent = [];   /* the filtered list currently rendered (row index ->
 /* FN-DN-SRC v1: DarkNama parts — same H3 format, own folder
    (download-data/dn/); the section loader and the background preload
    both read this one list. */
-const DLA_ARCHIVES = [{ base: DL_BASE, parts: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], src: 'new' }, { base: DL_BASE + 'ao/', parts: [1], src: 'ao' }, { base: DL_BASE + 'mbm/', parts: [1], src: 'mbm' }, { base: DL_BASE + 'dn/', parts: [1, 2], src: 'dn' }, { base: DL_BASE + 'srm/', parts: [1], src: 'srm' }, { base: DL_BASE + 'sm/', parts: [1], src: 'sm' }, { base: DL_BASE + 'ml/', parts: [1], src: 'ml' }, { base: DL_BASE + 'bf/', parts: [1], src: 'bf' }, /* FN-MBM-SRC v1; FN-SRM-SRC v1; FN-SM-SRC v1; FN-ML-SRC v1; FN-BF-SRC v1 */ { base: DL_BASE + 'fh/', parts: [1], src: 'fh' }, /* FN-FH-SRC v1 */ { base: DL_BASE + 'rz/', parts: [1], src: 'rz' }, /* FN-RZ-SRC v1 */{ base: OLD_DL_BASE, parts: [1, 2, 3], src: 'old' }];
+const DLA_ARCHIVES = [{ base: DL_BASE, parts: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], src: 'new' }, { base: DL_BASE + 'ao/', parts: [1], src: 'ao' }, { base: DL_BASE + 'mbm/', parts: [1], src: 'mbm' }, { base: DL_BASE + 'dn/', parts: [1, 2], src: 'dn' }, { base: DL_BASE + 'srm/', parts: [1], src: 'srm' }, { base: DL_BASE + 'sm/', parts: [1], src: 'sm' }, { base: DL_BASE + 'ml/', parts: [1], src: 'ml' }, { base: DL_BASE + 'bf/', parts: [1], src: 'bf' }, /* FN-MBM-SRC v1; FN-SRM-SRC v1; FN-SM-SRC v1; FN-ML-SRC v1; FN-BF-SRC v1 */ { base: DL_BASE + 'fh/', parts: [1], src: 'fh' }, /* FN-FH-SRC v1 */ { base: DL_BASE + 'rz/', parts: [1], src: 'rz' }, /* FN-RZ-SRC v1 */{ base: DL_BASE + 'imdb/', parts: [1], src: 'imdb' }, /* FN-IMDB-SRC v1 */{ base: OLD_DL_BASE, parts: [1, 2, 3], src: 'old' }];
 
 /* ---------- FN-DLA-PRELOAD v1: shared chunk ingestion ----------
    dlaIngestChunk is the exact parse initDlArchive used to do inline,
@@ -12072,7 +12166,7 @@ function dlaIngestChunk(ch, arc, n, entries, entryByImdb) {
      H3 title's year (AO H3 titles carry the real year).
      FN-DN-SRC v1: same for DN series URLs (film URLs carry the year in
      the file name; series URLs do not). */
-  const hym = (arc.src === 'ao' || arc.src === 'mbm' || arc.src === 'dn' || arc.src === 'srm' || arc.src === 'sm' || arc.src === 'ml' || arc.src === 'bf' || arc.src === 'fh' || arc.src === 'rz') ? /* FN-MBM-SRC v1: MBM H3 titles carry the real year, like AO; FN-SRM-SRC v1: SRM too; FN-SM-SRC v1: SM too; FN-ML-SRC v1: ML too; FN-BF-SRC v1: BF too; FN-FH-SRC v1: FH too; FN-RZ-SRC v1: RZ too */ (ch.split(/<\/h3>/i)[0] || '').match(/\b((?:19|20)\d{2})\b/) : null;
+  const hym = (arc.src === 'ao' || arc.src === 'mbm' || arc.src === 'dn' || arc.src === 'srm' || arc.src === 'sm' || arc.src === 'ml' || arc.src === 'bf' || arc.src === 'fh' || arc.src === 'rz' || arc.src === 'imdb') ? /* FN-MBM-SRC v1: MBM H3 titles carry the real year, like AO; FN-SRM-SRC v1: SRM too; FN-SM-SRC v1: SM too; FN-ML-SRC v1: ML too; FN-BF-SRC v1: BF too; FN-FH-SRC v1: FH too; FN-RZ-SRC v1: RZ too */ (ch.split(/<\/h3>/i)[0] || '').match(/\b((?:19|20)\d{2})\b/) : null;
   const year = ym ? +ym[1] : hym ? +hym[1] : 0;
   const ent = { title, imdb: imdbNoCode, num: numNoCode, rate, votes, year, type, links, soft: /<b>(SoftSub|HardSub)<\/b>/i.test(ch), /* FN-MBM-SRC v1 */ dub: /<b>Dubbed<\/b>/i.test(ch), nosub: /<b>NoSub<\/b>/i.test(ch), part: n, src: arc.src, _hrefs: new Set(hrefs) };
   dlaAddEntry(ent, arc, n, entries, entryByImdb);
